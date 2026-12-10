@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
-import { GlideClient, GlideClientConfiguration } from '@valkey/valkey-glide'
+import type { BaseClient } from '@valkey/valkey-glide'
+import { createValkeyClient } from '../../../lib/valkey'
 import {
   validateContactForm,
   buildMessageResponse,
@@ -16,43 +17,29 @@ const STREAM_NAME = 'contact-messages'
 const CONSUMER_GROUP = 'contact-processors'
 const CONSUMER_NAME = `consumer-${process.env.HOSTNAME || 'default'}`
 
-let client: GlideClient | undefined
+let clientPromise: Promise<BaseClient> | undefined
 
 /**
- * Get or initialize Valkey client with health check
+ * Get the shared Valkey client, creating it on first use.
+ * Concurrent first requests share one creation. A failed creation is not cached,
+ * so the next request retries. After that GLIDE reconnects on its own, so the
+ * client is not health-checked or replaced per request.
+ * In production it connects to ElastiCache over TLS with IAM auth; locally it
+ * connects to a plain Valkey server. See lib/valkey.ts.
  */
-async function getClient(): Promise<GlideClient> {
-  if (client) {
-    try {
-      await client.ping()
-      return client
-    } catch {
-      client = undefined
-    }
+function getClient(): Promise<BaseClient> {
+  if (!clientPromise) {
+    clientPromise = createValkeyClient().catch((error: unknown) => {
+      clientPromise = undefined
+      throw error
+    })
   }
-
-  const endpoint = process.env.VALKEY_ENDPOINT || 'localhost:6379'
-
-  const [host, portStr] = endpoint.split(':')
-  const port = parseInt(portStr, 10)
-
-  if (!host || isNaN(port)) {
-    throw new Error('VALKEY_ENDPOINT must be in format host:port')
-  }
-
-  const config: GlideClientConfiguration = {
-    addresses: [{ host, port }],
-    requestTimeout: 5000,
-    clientName: 'vercel_message_queue_client',
-  }
-
-  client = await GlideClient.createClient(config)
-  return client
+  return clientPromise
 }
 
 let groupCreated = false
 
-async function ensureConsumerGroup(client: GlideClient): Promise<void> {
+async function ensureConsumerGroup(client: BaseClient): Promise<void> {
   if (groupCreated) return
   try {
     await client.xgroupCreate(STREAM_NAME, CONSUMER_GROUP, '0', {
@@ -66,22 +53,20 @@ async function ensureConsumerGroup(client: GlideClient): Promise<void> {
   groupCreated = true
 }
 
+// Failures that mean the app cannot reach or authenticate to the cache: network
+// and TLS errors, a missing Vercel OIDC token, AWS IAM rejections, Valkey
+// authentication errors, and missing connection settings.
+const CONNECTION_ERROR_PATTERN =
+  /econnrefused|etimedout|enotfound|connection|timeout|timed out|\b(tls|ssl|certificate)\b|failed to create client|iam authentication|credential|oidc|noauth|wrongpass|authentication|is set but|must be in format|numeric port/i
+
 function handleError(error: unknown, defaultMessage: string) {
+  // Full details stay in the server logs; API responses use static text.
   console.error('API Error:', error)
 
-  const message = error instanceof Error ? error.message : ''
-
-  // Connection-related errors get a helpful explanation
-  if (
-    message.includes('ECONNREFUSED') ||
-    message.includes('ETIMEDOUT') ||
-    message.includes('ENOTFOUND') ||
-    message.includes('connection') ||
-    message.includes('timeout')
-  ) {
+  if (error instanceof Error && CONNECTION_ERROR_PATTERN.test(error.message)) {
     return NextResponse.json(
       {
-        error: `${defaultMessage}: Unable to connect to the Valkey server. Ensure VALKEY_ENDPOINT is configured and the server is reachable.`,
+        error: `${defaultMessage}: Unable to connect to the Valkey server. Check the ELASTICACHE_* environment variables (or VALKEY_ENDPOINT for local development) and that the server is reachable.`,
       },
       { status: 503 }
     )

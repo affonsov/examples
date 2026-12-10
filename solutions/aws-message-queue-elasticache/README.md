@@ -5,7 +5,7 @@ description: Learn to use Amazon ElastiCache with Next.js API Routes for reliabl
 framework: Next.js
 css: Tailwind
 type: Starter
-deployUrl: https://vercel.com/new/clone?repository-url=https://github.com/vercel/examples/tree/main/solutions/aws-message-queue-elasticache&project-name=aws-message-queue-elasticache&repository-name=aws-message-queue-elasticache&demo-title=Valkey%20Message%20Queue%20with%20Amazon%20ElastiCache%20and%20Next.js&env=VALKEY_ENDPOINT&envDescription=Valkey%20endpoint%20URL
+deployUrl: https://vercel.com/new/clone?repository-url=https://github.com/vercel/examples/tree/main/solutions/aws-message-queue-elasticache&project-name=aws-message-queue-elasticache&repository-name=aws-message-queue-elasticache&demo-title=Valkey%20Message%20Queue%20with%20Amazon%20ElastiCache%20and%20Next.js&env=AWS_ROLE_ARN,AWS_REGION,ELASTICACHE_ENDPOINT,ELASTICACHE_CACHE_NAME,ELASTICACHE_USER&envDescription=Connection%20details%20for%20your%20Amazon%20ElastiCache%20Serverless%20cache
 demoUrl: https://aws-message-queue-elasticache.vercel.app
 ---
 
@@ -15,7 +15,7 @@ This is an example of a Next.js application using Amazon ElastiCache for impleme
 
 ## How to Use
 
-This template demonstrates the code pattern for implementing message queues with Valkey streams. It's designed to work with Amazon ElastiCache in production environments.
+This template demonstrates the code pattern for implementing message queues with Valkey streams. It connects to Amazon ElastiCache Serverless for Valkey over its public endpoint, using IAM authentication and Vercel's OIDC federation, so no passwords or long-lived access keys are stored.
 
 ### Local Development
 
@@ -30,14 +30,14 @@ pnpm create next-app --example https://github.com/vercel/examples/tree/main/solu
 Using Docker:
 
 ```bash
-docker run -d -p 6379:6379 valkey/valkey:latest
+docker run -d -p 127.0.0.1:6379:6379 valkey/valkey:latest
 ```
 
 Or install Valkey directly following the [official installation guide](https://valkey.io/topics/installation/).
 
 **Configure environment:**
 
-Create an `.env.local` file:
+Create an `.env.local` file. When `ELASTICACHE_ENDPOINT` is not set, the app connects to a plain local Valkey server without TLS or IAM:
 
 ```bash
 VALKEY_ENDPOINT=localhost:6379
@@ -53,36 +53,82 @@ Visit <http://localhost:3000> to see the application.
 
 ### Production Deployment with Amazon ElastiCache
 
-ElastiCache clusters run within a VPC (private network), which requires network connectivity setup for production deployments on Vercel.
+In production the app connects to an [Amazon ElastiCache Serverless](https://aws.amazon.com/elasticache/serverless/) for Valkey cache through its [public endpoint](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/connecting-public-endpoint.html). No VPC peering, PrivateLink or Vercel Secure Compute is needed. Connections use TLS and IAM authentication:
 
-#### Networking Requirements
+1. At runtime the function exchanges its Vercel [OIDC](https://vercel.com/docs/oidc/aws) token for temporary AWS credentials by assuming `AWS_ROLE_ARN`.
+2. The [Valkey GLIDE](https://github.com/valkey-io/valkey-glide) client uses those credentials to sign an IAM authentication token for the cache, and refreshes it automatically.
 
-**For Vercel Enterprise customers**, connectivity to Amazon ElastiCache is available through [Vercel Secure Compute](https://vercel.com/docs/connectivity/secure-compute), which enables private network access between Vercel Functions and AWS VPC resources.
+The code is in [`lib/valkey.ts`](lib/valkey.ts).
 
-**High-level setup steps:**
+A public endpoint can be reached from the internet. What protects it is that every connection must use TLS and pass IAM authentication, which only the role below can satisfy. If you prefer a private endpoint, see the [Vercel Secure Compute documentation](https://vercel.com/docs/connectivity/secure-compute) (Enterprise).
 
-**AWS Side:**
+#### Environment variables
 
-1. Create an ElastiCache for Valkey cluster (version 7.0+) in your AWS VPC
-2. Configure security groups to allow traffic from Vercel's CIDR block
-3. Set up VPC peering or AWS PrivateLink based on your architecture
-4. Note the cluster endpoint URL
+When `ELASTICACHE_ENDPOINT` is set, the app uses ElastiCache and the other variables below are required, except `ELASTICACHE_PORT`.
 
-**Vercel Side:**
+| Variable                 | Required | Description                                                                          |
+| ------------------------ | -------- | ------------------------------------------------------------------------------------ |
+| `AWS_ROLE_ARN`           | Yes      | IAM role the function assumes through Vercel OIDC                                    |
+| `AWS_REGION`             | Yes      | AWS Region of the cache. Set it explicitly: Vercel otherwise sets it to the region the function runs in, which can differ from the cache's region. |
+| `ELASTICACHE_ENDPOINT`   | Yes      | Public endpoint host name of the cache, without the port                             |
+| `ELASTICACHE_PORT`       | No       | Port of the endpoint (defaults to `6379`)                                            |
+| `ELASTICACHE_CACHE_NAME` | Yes      | Name of the serverless cache, used to sign IAM authentication tokens                 |
+| `ELASTICACHE_USER`       | Yes      | Name of the IAM-enabled ElastiCache user the app authenticates as, for example `default.iam-user` |
 
-1. Contact Vercel to enable Secure Compute for your Enterprise account
-2. Coordinate with Vercel to receive your dedicated CIDR block
-3. Add the ElastiCache endpoint to your project environment variables:
+When you add Amazon ElastiCache to a Vercel project from the Vercel Marketplace, Vercel sets these variables for you.
 
-```bash
-VALKEY_ENDPOINT=your-cluster.cache.amazonaws.com:6379
-```
+#### Set it up yourself
 
-4. Deploy your application
+If you create the cache yourself instead of using the Marketplace:
 
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/vercel/examples/tree/main/solutions/aws-message-queue-elasticache&project-name=aws-message-queue-elasticache&repository-name=aws-message-queue-elasticache&demo-title=Valkey%20Message%20Queue%20with%20Amazon%20ElastiCache%20and%20Next.js&env=VALKEY_ENDPOINT&envDescription=Valkey%20endpoint%20URL)
+1. In your AWS account, create an ElastiCache Serverless for Valkey cache with the public endpoint enabled. Attach a user group that contains only IAM-enabled users. An IAM-enabled user needs the same value as its user name and user ID. AWS's `default.iam-user` and `default.iam-user-group` are the simplest option. Use that user name for `ELASTICACHE_USER`.
+2. Add Vercel as an OIDC identity provider in IAM, using the **Team** provider URL (`https://oidc.vercel.com/<TEAM_SLUG>`) and audience (`https://vercel.com/<TEAM_SLUG>`) from [Vercel's OIDC guide for AWS](https://vercel.com/docs/oidc/aws). The trust policy below assumes the Team issuer mode; for Global mode, use the Global provider URL and condition keys from that guide.
+3. Create an IAM role with a trust policy that only your project can use. Replace the placeholders; the `sub` condition names your team, project and environment:
 
-For detailed networking configuration, refer to the [Vercel Secure Compute documentation](https://vercel.com/docs/connectivity/secure-compute).
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Principal": {
+           "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/oidc.vercel.com/<TEAM_SLUG>"
+         },
+         "Action": "sts:AssumeRoleWithWebIdentity",
+         "Condition": {
+           "StringEquals": {
+             "oidc.vercel.com/<TEAM_SLUG>:aud": "https://vercel.com/<TEAM_SLUG>",
+             "oidc.vercel.com/<TEAM_SLUG>:sub": "owner:<TEAM_SLUG>:project:<PROJECT_NAME>:environment:production"
+           }
+         }
+       }
+     ]
+   }
+   ```
+
+   To also allow preview deployments of the same project, use `StringLike` for `sub` with a list that names your project and each allowed environment. Do not use `project:*`, which lets every project in the team assume the role.
+
+4. Attach a policy that allows `elasticache:Connect` on only your cache and your user (do not use `*`):
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": "elasticache:Connect",
+         "Resource": [
+           "arn:aws:elasticache:<REGION>:<ACCOUNT_ID>:serverlesscache:<CACHE_NAME>",
+           "arn:aws:elasticache:<REGION>:<ACCOUNT_ID>:user:<USER_NAME>"
+         ]
+       }
+     ]
+   }
+   ```
+
+5. Set the environment variables above in your Vercel project, then deploy.
+
+<!-- TODO: add the Marketplace `products` parameter to the Deploy button URL once the ElastiCache product slug is known. -->
 
 ## How It Works
 

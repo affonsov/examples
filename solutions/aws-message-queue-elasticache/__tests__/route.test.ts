@@ -6,13 +6,20 @@ const mockClient = {
   xreadgroup: vi.fn(),
   xack: vi.fn(),
   xgroupCreate: vi.fn().mockResolvedValue('OK'),
-  ping: vi.fn().mockResolvedValue('PONG'),
 }
 
 vi.mock('@valkey/valkey-glide', () => ({
   GlideClient: {
     createClient: vi.fn().mockResolvedValue(mockClient),
   },
+  GlideClusterClient: {
+    createClient: vi.fn().mockResolvedValue(mockClient),
+  },
+  ServiceType: { Elasticache: 'Elasticache', MemoryDB: 'MemoryDB' },
+}))
+
+vi.mock('@vercel/oidc-aws-credentials-provider', () => ({
+  awsCredentialsProvider: vi.fn(() => vi.fn()),
 }))
 
 process.env.VALKEY_ENDPOINT = 'localhost:6379'
@@ -25,7 +32,6 @@ beforeEach(() => {
   mockClient.xreadgroup.mockReset()
   mockClient.xack.mockReset()
   mockClient.xgroupCreate.mockResolvedValue('OK')
-  mockClient.ping.mockResolvedValue('PONG')
 })
 
 describe('Valkey client config', () => {
@@ -92,9 +98,31 @@ describe('POST /api/messages', () => {
     expect(data.error).toContain('200')
   })
 
+  it('sends the contact form to the stream with a capped length', async () => {
+    mockClient.xadd.mockResolvedValue('1-0')
+
+    const request = new Request('http://localhost/api/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'A', email: 'a@b.com', message: 'hi' }),
+    })
+    await POST(request)
+
+    expect(mockClient.xadd).toHaveBeenCalledWith(
+      'contact-messages',
+      [
+        ['name', 'A'],
+        ['email', 'a@b.com'],
+        ['message', 'hi'],
+        ['timestamp', expect.any(String)],
+      ],
+      { trim: { method: 'maxlen', threshold: 10000, exact: false } }
+    )
+  })
+
   it('returns 500 without leaking error details', async () => {
     mockClient.xadd.mockRejectedValue(
-      new Error('Connection refused to secret-host.internal:6379')
+      new Error('Unexpected failure at secret-host.internal:6379')
     )
 
     const request = new Request('http://localhost/api/messages', {
@@ -109,6 +137,31 @@ describe('POST /api/messages', () => {
     expect(response.status).toBe(500)
     expect(data.error).toBe('Failed to produce message')
     expect(data.error).not.toContain('secret-host')
+  })
+
+  it.each([
+    ['a refused connection', 'Connection refused to secret-host.internal:6379'],
+    ['a missing Vercel OIDC token', "VercelOidcTokenError: The 'x-vercel-oidc-token' header is missing"],
+    ['a failed client creation', 'Failed to create client: IAM authentication error: secret-role'],
+    ['an STS rejection', 'Failed to get AWS credentials: AccessDenied for secret-role'],
+    ['a TLS failure', 'TLS handshake failed for secret-host.internal'],
+    ['a Valkey auth rejection', 'WRONGPASS invalid username-password pair for secret-user'],
+    ['missing AWS variables', 'ELASTICACHE_ENDPOINT is set but these variables are missing: AWS_ROLE_ARN'],
+  ])('returns 503 without leaking details for %s', async (_label, detail) => {
+    mockClient.xadd.mockRejectedValue(new Error(detail))
+
+    const request = new Request('http://localhost/api/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'A', email: 'a@b.com', message: 'hi' }),
+    })
+
+    const response = await POST(request)
+    const data = await response.json()
+
+    expect(response.status).toBe(503)
+    expect(data.error).toContain('Unable to connect to the Valkey server')
+    expect(JSON.stringify(data)).not.toMatch(/secret/)
   })
 })
 
@@ -202,5 +255,95 @@ describe('DELETE /api/messages', () => {
 
     const response = await DELETE(request)
     expect(response.status).toBe(400)
+  })
+})
+
+describe('client lifecycle', () => {
+  const emptyQueue = () => {
+    mockClient.xautoclaim.mockResolvedValue(['0-0', {}, []])
+    mockClient.xreadgroup.mockResolvedValue([])
+  }
+
+  async function freshRoute() {
+    vi.resetModules()
+    const glide = await import('@valkey/valkey-glide')
+    vi.mocked(glide.GlideClient.createClient).mockClear()
+    vi.mocked(glide.GlideClusterClient.createClient).mockClear()
+    const route = await import('../app/api/messages/route')
+    return { route, glide }
+  }
+
+  it('creates one client for concurrent first requests', async () => {
+    emptyQueue()
+    const { route, glide } = await freshRoute()
+
+    await Promise.all([route.GET(), route.GET(), route.GET()])
+
+    expect(glide.GlideClient.createClient).toHaveBeenCalledTimes(1)
+  })
+
+  it('reuses the same client for later requests', async () => {
+    emptyQueue()
+    const { route, glide } = await freshRoute()
+
+    const first = await route.GET()
+    const second = await route.GET()
+
+    expect(first.status).toBe(200)
+    expect(second.status).toBe(200)
+    expect(glide.GlideClient.createClient).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries client creation after a failure', async () => {
+    emptyQueue()
+    const { route, glide } = await freshRoute()
+    vi.mocked(glide.GlideClient.createClient).mockRejectedValueOnce(
+      new Error('Failed to create client')
+    )
+
+    const failed = await route.GET()
+    const retried = await route.GET()
+
+    expect(failed.status).toBe(503)
+    expect(retried.status).toBe(200)
+    expect(glide.GlideClient.createClient).toHaveBeenCalledTimes(2)
+  })
+
+  it('creates the consumer group once', async () => {
+    emptyQueue()
+    const { route } = await freshRoute()
+    mockClient.xgroupCreate.mockClear()
+
+    await route.GET()
+    await route.GET()
+
+    expect(mockClient.xgroupCreate).toHaveBeenCalledTimes(1)
+    expect(mockClient.xgroupCreate).toHaveBeenCalledWith(
+      'contact-messages',
+      'contact-processors',
+      '0',
+      { mkStream: true }
+    )
+  })
+
+  it('uses the cluster client when ELASTICACHE_ENDPOINT is set', async () => {
+    emptyQueue()
+    const env = {
+      ELASTICACHE_ENDPOINT: 'my-cache.serverless.use1.cache.amazonaws.com',
+      ELASTICACHE_CACHE_NAME: 'my-cache',
+      ELASTICACHE_USER: 'default.iam-user',
+      AWS_REGION: 'us-east-1',
+      AWS_ROLE_ARN: 'arn:aws:iam::123456789012:role/vercel-app',
+    }
+    Object.assign(process.env, env)
+    try {
+      const { route, glide } = await freshRoute()
+      await route.GET()
+
+      expect(glide.GlideClusterClient.createClient).toHaveBeenCalledTimes(1)
+      expect(glide.GlideClient.createClient).not.toHaveBeenCalled()
+    } finally {
+      for (const name of Object.keys(env)) delete process.env[name]
+    }
   })
 })

@@ -16,7 +16,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@valkey/valkey-glide": "^2.3.0",
+    "@valkey/valkey-glide": "^2.6.0",
+    "@vercel/oidc-aws-credentials-provider": "^3.3.23",
     "@vercel/examples-ui": "^2.0.1",
     "next": "^16.2.1",
     "react": "^19.2.4",
