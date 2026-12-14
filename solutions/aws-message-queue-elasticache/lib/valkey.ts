@@ -140,6 +140,11 @@ export async function createValkeyClient(
     return GlideClient.createClient(localConfig)
   }
 
+  // On Vercel, credentials come from Vercel OIDC federation. Anywhere else (a
+  // developer machine, an EC2 instance) there is no OIDC token, so GLIDE falls
+  // back to the default AWS credential chain (environment, profile, instance role).
+  const onVercel = Boolean(env.VERCEL || env.VERCEL_OIDC_TOKEN)
+
   // ElastiCache Serverless is cluster-mode enabled, so it needs the cluster client.
   const awsConfig: GlideClusterClientConfiguration = {
     addresses: [{ host: config.host, port: config.port }],
@@ -152,10 +157,12 @@ export async function createValkeyClient(
         clusterName: config.cacheName,
         service: ServiceType.Elasticache,
         region: config.region,
-        credentialProvider: createGlideCredentialProvider(
-          config.roleArn,
-          config.region
-        ),
+        ...(onVercel && {
+          credentialProvider: createGlideCredentialProvider(
+            config.roleArn,
+            config.region
+          ),
+        }),
       },
     },
   }

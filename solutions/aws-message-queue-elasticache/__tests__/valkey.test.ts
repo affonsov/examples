@@ -133,6 +133,8 @@ describe('resolveConnectionConfig input checks', () => {
   })
 })
 
+const vercelEnv = { ...awsEnv, VERCEL: '1' }
+
 describe('createValkeyClient', () => {
   it('creates a plain standalone client in local mode', async () => {
     await createValkeyClient({})
@@ -146,7 +148,7 @@ describe('createValkeyClient', () => {
   })
 
   it('creates a TLS cluster client with IAM auth in aws mode', async () => {
-    await createValkeyClient(awsEnv)
+    await createValkeyClient(vercelEnv)
     expect(glide.GlideClient.createClient).not.toHaveBeenCalled()
     expect(glide.GlideClusterClient.createClient).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -166,7 +168,7 @@ describe('createValkeyClient', () => {
   })
 
   it('assumes the app role through Vercel OIDC', async () => {
-    await createValkeyClient(awsEnv)
+    await createValkeyClient(vercelEnv)
     expect(oidc.awsCredentialsProvider).toHaveBeenCalledWith({
       roleArn: awsEnv.AWS_ROLE_ARN,
       clientConfig: { region: 'us-east-1' },
@@ -181,7 +183,7 @@ describe('createValkeyClient', () => {
       sessionToken: 'token',
       expiration,
     })
-    await createValkeyClient(awsEnv)
+    await createValkeyClient(vercelEnv)
 
     const [config] = vi.mocked(glide.GlideClusterClient.createClient).mock
       .calls[0] as [any]
@@ -192,5 +194,24 @@ describe('createValkeyClient', () => {
       sessionToken: 'token',
       expiresAtEpochMillis: expiration.getTime(),
     })
+  })
+
+  it('uses the default AWS credential chain outside Vercel', async () => {
+    await createValkeyClient(awsEnv)
+
+    const [config] = vi.mocked(glide.GlideClusterClient.createClient).mock
+      .calls[0] as [any]
+    expect(config.credentials.iamConfig).not.toHaveProperty('credentialProvider')
+    expect(oidc.awsCredentialsProvider).not.toHaveBeenCalled()
+  })
+
+  it('treats a pulled VERCEL_OIDC_TOKEN as running with Vercel OIDC', async () => {
+    await createValkeyClient({ ...awsEnv, VERCEL_OIDC_TOKEN: 'token' })
+
+    const [config] = vi.mocked(glide.GlideClusterClient.createClient).mock
+      .calls[0] as [any]
+    expect(config.credentials.iamConfig.credentialProvider).toEqual(
+      expect.any(Function)
+    )
   })
 })
