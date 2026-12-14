@@ -9,6 +9,7 @@ const mockClient = {
 }
 
 vi.mock('@valkey/valkey-glide', () => ({
+  ClosingError: class ClosingError extends Error {},
   GlideClient: {
     createClient: vi.fn().mockResolvedValue(mockClient),
   },
@@ -309,6 +310,36 @@ describe('client lifecycle', () => {
     expect(glide.GlideClient.createClient).toHaveBeenCalledTimes(2)
   })
 
+  it('creates a new client after the old one closed for good', async () => {
+    emptyQueue()
+    const { route, glide } = await freshRoute()
+    await route.GET()
+    mockClient.xgroupCreate.mockClear()
+    mockClient.xautoclaim.mockRejectedValueOnce(
+      new glide.ClosingError('client closed')
+    )
+
+    const failed = await route.GET()
+    const recovered = await route.GET()
+
+    expect(failed.status).toBe(500)
+    expect(recovered.status).toBe(200)
+    expect(glide.GlideClient.createClient).toHaveBeenCalledTimes(2)
+    expect(mockClient.xgroupCreate).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the client after an ordinary command error', async () => {
+    emptyQueue()
+    const { route, glide } = await freshRoute()
+    await route.GET()
+    mockClient.xautoclaim.mockRejectedValueOnce(new Error('WRONGTYPE'))
+
+    await route.GET()
+    await route.GET()
+
+    expect(glide.GlideClient.createClient).toHaveBeenCalledTimes(1)
+  })
+
   it('creates the consumer group once', async () => {
     emptyQueue()
     const { route } = await freshRoute()
@@ -344,6 +375,25 @@ describe('client lifecycle', () => {
       expect(glide.GlideClient.createClient).not.toHaveBeenCalled()
     } finally {
       for (const name of Object.keys(env)) delete process.env[name]
+    }
+  })
+
+  it.each([
+    ['half configured', { ELASTICACHE_CACHE_NAME: 'my-cache' }],
+    ['a deployment without a cache', { VERCEL_ENV: 'production' }],
+  ])('returns 503 for %s', async (_case, env) => {
+    const saved = process.env.VALKEY_ENDPOINT
+    delete process.env.VALKEY_ENDPOINT
+    Object.assign(process.env, env)
+    try {
+      const { route, glide } = await freshRoute()
+      const response = await route.GET()
+
+      expect(response.status).toBe(503)
+      expect(glide.GlideClient.createClient).not.toHaveBeenCalled()
+    } finally {
+      for (const name of Object.keys(env)) delete process.env[name]
+      process.env.VALKEY_ENDPOINT = saved
     }
   })
 })

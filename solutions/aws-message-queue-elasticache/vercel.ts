@@ -1,6 +1,6 @@
-import { defineConfig } from '@vercel/config'
+import type { VercelConfig } from '@vercel/config/v1'
 
-export default defineConfig({
+export const config: VercelConfig = {
   buildCommand: 'pnpm turbo build',
   ignoreCommand: 'pnpm dlx turbo-ignore',
-})
+}

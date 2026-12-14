@@ -95,6 +95,37 @@ describe('resolveConnectionConfig input checks', () => {
     ).toThrow('numeric port')
   })
 
+  it('rejects ELASTICACHE_* settings without ELASTICACHE_ENDPOINT', () => {
+    const { ELASTICACHE_ENDPOINT: _endpoint, ...env } = awsEnv
+    expect(() => resolveConnectionConfig(env)).toThrow(
+      'ELASTICACHE_PORT, ELASTICACHE_CACHE_NAME, ELASTICACHE_USER is set but ELASTICACHE_ENDPOINT is missing'
+    )
+  })
+
+  it.each(['production', 'preview'])(
+    'rejects a %s deployment with no endpoint',
+    (vercelEnv) => {
+      expect(() =>
+        resolveConnectionConfig({ VERCEL: '1', VERCEL_ENV: vercelEnv })
+      ).toThrow('ELASTICACHE_ENDPOINT is missing')
+    }
+  )
+
+  it('allows local Valkey after vercel env pull (development)', () => {
+    expect(
+      resolveConnectionConfig({ VERCEL: '1', VERCEL_ENV: 'development' })
+    ).toMatchObject({ mode: 'local', host: 'localhost' })
+  })
+
+  it('allows VALKEY_ENDPOINT on a Vercel deployment', () => {
+    expect(
+      resolveConnectionConfig({
+        VERCEL_ENV: 'preview',
+        VALKEY_ENDPOINT: 'valkey:6379',
+      })
+    ).toMatchObject({ mode: 'local', host: 'valkey' })
+  })
+
   it('treats a blank ELASTICACHE_ENDPOINT as unset', () => {
     expect(resolveConnectionConfig({ ELASTICACHE_ENDPOINT: '' })).toMatchObject({
       mode: 'local',

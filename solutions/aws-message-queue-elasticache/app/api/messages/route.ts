@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server'
-import type { BaseClient } from '@valkey/valkey-glide'
+import { ClosingError, type BaseClient } from '@valkey/valkey-glide'
 import { createValkeyClient } from '../../../lib/valkey'
 import {
   validateContactForm,
@@ -57,11 +57,18 @@ async function ensureConsumerGroup(client: BaseClient): Promise<void> {
 // and TLS errors, a missing Vercel OIDC token, AWS IAM rejections, Valkey
 // authentication errors, and missing connection settings.
 const CONNECTION_ERROR_PATTERN =
-  /econnrefused|etimedout|enotfound|connection|timeout|timed out|\b(tls|ssl|certificate)\b|failed to create client|iam authentication|credential|oidc|noauth|wrongpass|authentication|is set but|must be in format|numeric port/i
+  /econnrefused|etimedout|enotfound|connection|timeout|timed out|\b(tls|ssl|certificate)\b|failed to create client|iam authentication|credential|oidc|noauth|wrongpass|authentication|is set but|endpoint is missing|must be in format|numeric port/i
 
 function handleError(error: unknown, defaultMessage: string) {
   // Full details stay in the server logs; API responses use static text.
   console.error('API Error:', error)
+
+  // GLIDE does not reconnect a client that was closed for good. Drop it so the
+  // next request creates a new one instead of failing until the instance recycles.
+  if (error instanceof ClosingError) {
+    clientPromise = undefined
+    groupCreated = false
+  }
 
   if (error instanceof Error && CONNECTION_ERROR_PATTERN.test(error.message)) {
     return NextResponse.json(

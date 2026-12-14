@@ -56,7 +56,7 @@ Visit <http://localhost:3000> to see the application.
 In production the app connects to an [Amazon ElastiCache Serverless](https://aws.amazon.com/elasticache/serverless/) for Valkey cache through its [public endpoint](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/connecting-public-endpoint.html). No VPC peering, PrivateLink or Vercel Secure Compute is needed. Connections use TLS and IAM authentication:
 
 1. At runtime the function exchanges its Vercel [OIDC](https://vercel.com/docs/oidc/aws) token for temporary AWS credentials by assuming `AWS_ROLE_ARN`.
-2. The [Valkey GLIDE](https://github.com/valkey-io/valkey-glide) client uses those credentials to sign an IAM authentication token for the cache, and refreshes it automatically.
+2. The [Valkey GLIDE](https://github.com/valkey-io/valkey-glide) client uses those credentials to sign an IAM authentication token for the cache. An IAM token is valid for 15 minutes, so GLIDE signs a new one every 5 minutes, asking for fresh credentials each time. If a renewal fails, GLIDE keeps the last valid token, and open connections are not affected.
 
 The code is in [`lib/valkey.ts`](lib/valkey.ts).
 
@@ -81,7 +81,7 @@ When you add Amazon ElastiCache to a Vercel project from the Vercel Marketplace,
 
 If you create the cache yourself instead of using the Marketplace:
 
-1. In your AWS account, create an ElastiCache Serverless for Valkey cache with the public endpoint enabled. Attach a user group that contains only IAM-enabled users. An IAM-enabled user needs the same value as its user name and user ID. AWS's `default.iam-user` and `default.iam-user-group` are the simplest option. Use that user name for `ELASTICACHE_USER`.
+1. In your AWS account, create an ElastiCache Serverless for Valkey cache (Valkey 9) with the public endpoint enabled. Attach a user group that contains only IAM-enabled users. An IAM-enabled user needs the same value as its user name and user ID. AWS's `default.iam-user` and `default.iam-user-group` are the simplest option. Use that user name for `ELASTICACHE_USER`.
 2. Add Vercel as an OIDC identity provider in IAM, using the **Team** provider URL (`https://oidc.vercel.com/<TEAM_SLUG>`) and audience (`https://vercel.com/<TEAM_SLUG>`) from [Vercel's OIDC guide for AWS](https://vercel.com/docs/oidc/aws). The trust policy below assumes the Team issuer mode; for Global mode, use the Global provider URL and condition keys from that guide.
 3. Create an IAM role with a trust policy that only your project can use. Replace the placeholders; the `sub` condition names your team, project and environment:
 
@@ -106,7 +106,21 @@ If you create the cache yourself instead of using the Marketplace:
    }
    ```
 
-   To also allow preview deployments of the same project, use `StringLike` for `sub` with a list that names your project and each allowed environment. Do not use `project:*`, which lets every project in the team assume the role.
+   To also allow preview deployments of the same project, keep `aud` under `StringEquals` and list each allowed environment for `sub`:
+
+   ```json
+   "Condition": {
+     "StringEquals": {
+       "oidc.vercel.com/<TEAM_SLUG>:aud": "https://vercel.com/<TEAM_SLUG>",
+       "oidc.vercel.com/<TEAM_SLUG>:sub": [
+         "owner:<TEAM_SLUG>:project:<PROJECT_NAME>:environment:production",
+         "owner:<TEAM_SLUG>:project:<PROJECT_NAME>:environment:preview"
+       ]
+     }
+   }
+   ```
+
+   Do not use `project:*`, which lets every project in the team assume the role.
 
 4. Attach a policy that allows `elasticache:Connect` on only your cache and your user (do not use `*`):
 

@@ -40,6 +40,13 @@ const AWS_REQUIRED_VARS = [
   'ELASTICACHE_USER',
 ] as const
 
+// Cache settings that only make sense together with ELASTICACHE_ENDPOINT.
+const ELASTICACHE_VARS = [
+  'ELASTICACHE_PORT',
+  'ELASTICACHE_CACHE_NAME',
+  'ELASTICACHE_USER',
+] as const
+
 export function resolveConnectionConfig(
   env: Env = process.env
 ): ValkeyConnectionConfig {
@@ -59,6 +66,23 @@ export function resolveConnectionConfig(
       cacheName: env.ELASTICACHE_CACHE_NAME!,
       user: env.ELASTICACHE_USER!,
     }
+  }
+
+  // Fail fast instead of silently falling back to localhost when the cache is
+  // half configured, or when a Vercel deployment has no cache configured at all.
+  const partial = ELASTICACHE_VARS.filter((name) => env[name])
+  if (partial.length > 0) {
+    throw new Error(
+      `${partial.join(', ')} is set but ELASTICACHE_ENDPOINT is missing`
+    )
+  }
+  if (
+    !env.VALKEY_ENDPOINT &&
+    (env.VERCEL_ENV === 'production' || env.VERCEL_ENV === 'preview')
+  ) {
+    throw new Error(
+      'ELASTICACHE_ENDPOINT is missing: set the ELASTICACHE_* environment variables for this deployment'
+    )
   }
 
   const [host, portStr] = (env.VALKEY_ENDPOINT || 'localhost:6379').split(':')
